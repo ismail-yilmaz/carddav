@@ -31,6 +31,15 @@ constexpr const char *sAddressBookPropFind =
 	"</D:prop>"
 	"</D:propfind>";
 
+constexpr const char *sListContactsPropFind =
+	"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+	"<D:propfind xmlns:D=\"DAV:\">"
+	"<D:prop>"
+	"<D:getetag/>"
+	"<D:resourcetype/>"
+	"</D:prop>"
+	"</D:propfind>";
+
 constexpr const char *sAddressBookQuery =
 	"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
 	"<C:addressbook-query xmlns:C=\"urn:ietf:params:xml:ns:carddav\">"
@@ -58,17 +67,60 @@ constexpr const char *sTextMatchFilter =
 	"</C:prop-filter>"
 	"</C:filter>";
 
-String CardDavGetEventPath(const String& path)
+String ExtractVCardUid(const String& vcard_data)
 {
-	String event_id = (String) UuidValueGen().Get() + ".vcf";
-	return AppendFileName(path, event_id);
+	String s = vcard_data;
+	s.Replace("\r\n ", "");
+	s.Replace("\r\n\t", "");
+	s.Replace("\n ", "");
+	s.Replace("\n\t", "");
+	s.Replace("\r\n", "\n");
+	for(const String& ln : Split(s, '\n', false)) {
+		String t = TrimRight(ln);
+		int col = t.Find(':');
+		if(col <= 0)
+			continue;
+		String key = t.Left(col);
+		int semi = key.Find(';');
+		if(semi >= 0)
+			key = key.Left(semi);
+		int dot = key.Find('.');
+		if(dot >= 0)
+			key = key.Mid(dot + 1);
+		if(ToUpper(key) == "UID") {
+			String uid = TrimBoth(t.Mid(col + 1));
+			if(!IsNull(uid) && uid.FindFirstOf(" \t\r\n/\\?#%") < 0)
+				return uid;
+		}
+	}
+	return Null;
+}
+
+String CardDavGetContactPath(const String& path, const String& vcard_data)
+{
+	if(path.EndsWith(".vcf"))
+		return path;
+	String uid = ExtractVCardUid(vcard_data);
+	String card_id = Nvl(uid, (String) UuidValueGen().Get());
+	if(!card_id.EndsWith(".vcf"))
+		card_id << ".vcf";
+	return path.EndsWith("/") ? path + card_id : path + "/" + card_id;
+}
+
+String BuildAddressBookFilterXml(const String& filter)
+{
+	if(IsNull(filter))
+		return "<C:filter/>";
+	if(TrimLeft(filter).StartsWith("<"))
+		return filter;
+	return Format(sTextMatchFilter, DeXml(filter));
 }
 
 String BuildMultiGetXml(const Vector<String>& event_urls)
 {
     String hrefs;
     for(const String& url : event_urls)
-        hrefs << "<D:href>" << url << "</D:href>";
+        hrefs << "<D:href>" << DeXml(url) << "</D:href>";
     return Format(sAddressBookMultiget, hrefs);
 }
 
@@ -103,9 +155,14 @@ void CardDAVRequest::StartGetAddressBooks(const String& path)
 	StartPropFind(path, 1, sAddressBookPropFind);
 }
 
+void CardDAVRequest::StartListContacts(const String& path)
+{
+	StartPropFind(path, 1, sListContactsPropFind);
+}
+
 void CardDAVRequest::StartGetContacts(const String& path, const String& filter)
 {
-	StartReport(path, Format(sAddressBookQuery, filter));
+	StartReport(path, Format(sAddressBookQuery, BuildAddressBookFilterXml(filter)));
 	Header("Depth", "1");
 }
 
@@ -117,19 +174,21 @@ void CardDAVRequest::StartGetContacts(const String& path, const Vector<String>& 
 
 void CardDAVRequest::StartAddContact(const String& path, const String& vcard_data)
 {
-	StartSaveFile(CardDavGetEventPath(path), vcard_data, "text/vcard");
+	StartSaveFile(CardDavGetContactPath(path, vcard_data), vcard_data, "text/vcard; charset=utf-8");
 }
 
 void CardDAVRequest::StartUpdateContact(const String& path, const String& vcard_data, const String& etag)
 {
-	StartSaveFile(path, vcard_data, "text/vcard");
+	StartSaveFile(path, vcard_data, "text/vcard; charset=utf-8");
 	if(!IsNull(etag))
 		Header("If-Match", etag);
 }
 
-void CardDAVRequest::StartDeleteContact(const String& path)
+void CardDAVRequest::StartDeleteContact(const String& path, const String& etag)
 {
 	StartDelete(path);
+	if(!IsNull(etag))
+		Header("If-Match", etag);
 }
 
 void CardDAVRequest::StartGetContact(const String& path)
@@ -152,6 +211,12 @@ String CardDAVRequest::GetAddressBookHomeSet(const String& path)
 String CardDAVRequest::GetAddressBooks(const String& path)
 {
 	StartGetAddressBooks(path);
+	return Execute();
+}
+
+String CardDAVRequest::ListContacts(const String& path)
+{
+	StartListContacts(path);
 	return Execute();
 }
 
@@ -181,9 +246,9 @@ bool CardDAVRequest::UpdateContact(const String& path, const String& vcard_data,
 	return IsSuccess();
 }
 
-bool CardDAVRequest::DeleteContact(const String& path)
+bool CardDAVRequest::DeleteContact(const String& path, const String& etag)
 {
-	StartDeleteContact(path);
+	StartDeleteContact(path, etag);
 	Execute();
 	return IsSuccess();
 }
